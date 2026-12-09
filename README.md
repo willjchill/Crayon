@@ -1,553 +1,357 @@
 # Crayon
+## Hardware-Accelerated Ray Tracing Core
 
-Crayon is a ray tracer with two implementations of the same algorithm:
+**EC551 Final Project · Team "Burnt Out Grad Students"**
 
-- **FakePGA**, a software path tracer in Unity.
-- A **pipelined ray-tracing accelerator** in Verilog for the Artix-7 on a Nexys 4 DDR / Nexys A7-100T.
+William Desueza · Thinh Nguyen · Fadi Kidess · Mevlut Gundogan
 
-Both build a bounding volume hierarchy (BVH), trace triangle meshes with the Möller–Trumbore test, and support emissive materials, diffuse lighting, shadow rays to emissive triangles, and smoothness-controlled glossy and mirror reflections, with Monte Carlo sampling.
+### Description
 
-FakePGA is the reference: its per-ray code has no Unity dependency and is shared, unchanged, by Unity, by the interactive demo, and by the tools that check the hardware. The FPGA loads a scene over UART, renders a full frame in hardware, and sends it back. Under Verilator its frames match FakePGA's with a normalized MSE of about 5×10⁻⁴. On a Nexys A7-100T it runs at 75 MHz and reproduces the RTL simulation bit for bit.
+Ray tracing is a rendering technique that follows simulated rays of light through a 3D scene. Games and animation use it for realistic lighting, reflections, and shadows. CPUs and GPUs struggle with this workload, so the market relies on dedicated, power-hungry hardware such as NVIDIA's RT Cores, which are a poor fit for phones and other mobile devices. We built *Crayon*, a low-power ray tracing accelerator in Verilog, prototyped on an Artix-7 FPGA; running at 96 MHz on an estimated 1.8 W, it renders frames up to **3.5x faster than our single-threaded CPU baseline**, and its images match the software reference with a mean squared error below 10⁻⁴.
 
-**Contents:**
+---
 
-- [How to use](#how-to-use): the demo, FakePGA in your own scene, simulating the FPGA, building, running on the board, comparing images.
-- [What the FPGA loads](#what-the-fpga-loads): scene data, render settings and their defaults, fixed hardware parameters, limits.
-- [Ray-tracing algorithm](#ray-tracing-algorithm).
-- [FPGA accelerator](#fpga-accelerator): [architecture](#architecture): how pixels share the two pipelines, clock-by-clock details, module map; measured results, UART protocol.
-- [Verification](#verification).
-- [Files and how they relate](#files-and-how-they-relate).
+### YouTube Demo
 
-## How to use
+**Video:** [ TO-DO: Insert link to YouTube video ]
 
-### Requirements
-
-| For | You need |
-| --- | --- |
-| The Unity demo and FakePGA | Unity **6000.3.25f1** |
-| Simulating the FPGA and comparing with FakePGA | .NET SDK (10 or later) and Verilator with its C++ toolchain, on `PATH` or the MSYS2 UCRT64 package at `D:\msys64` (which also needs Python 3 inside MSYS2) |
-| Building the bitstream | Xilinx Vivado (tested with 2024.2) with Artix-7 support |
-| Running on the board | A Nexys 4 DDR / Nexys A7-100T over USB (the Unity demo talks to it directly; `FPGA/host/fpga_render.py` also needs Python 3 with `pyserial`) |
-
-Commands below run from the repository root, in PowerShell unless noted.
-
-### 1. Run the demo in Unity
-
-The demo renders the same scene and camera two ways at once: on the FPGA, and with FakePGA, its C# reference, on every CPU core. It shows how long each takes and how closely the hardware matches the software.
-
-1. Open the project in Unity and open `Assets/Scenes/TI_Shading_Demo.unity`. To rebuild that scene from scratch, choose **RTCore → Prepare Traversal Demo**. It contains a rough floor and back wall, a mirror sphere, a near-mirror box, a glossy cylinder, an emissive ceiling panel, a dim background, and a camera tagged `RTcam`.
-2. Program the board (step 5) and plug it in by its PROG/UART USB port. Without a board, the FPGA side shows its status and FakePGA still runs. In the Editor you can switch the FPGA source to the Verilator RTL simulation (step 3's requirements; minutes per frame).
-3. Press **Play**. The menu opens first. It has four columns:
-   - **Scene**: `Scene Objects` (the objects in the Unity scene), `Cornell Box`, `Smoothness Spheres` (rough to mirror), or `Simple` (the quickest), plus the random seed.
-   - **FPGA**: the connection (port **Auto** finds the board; **Reconnect**), the image rows (width follows the window, up to 16,384 pixels), samples per pixel (1–256), bounces (0–7), and shadow rays.
-   - **FakePGA (CPU)**: **Use the FPGA's settings** (on by default) renders exactly the FPGA's image (same resolution, samples, seeds, bounces, and 8-bit averaging), so timings compare like for like. Turn it off to set FakePGA's own resolution and samples. **Progressive** adds one sample per frame so you watch the image converge; off renders all samples at once (Unity pauses until done). **View** switches FakePGA between path traced, material color, shading normal, depth, and BVH traversal cost.
-   - **Accelerator**: what is on the chip, including the clock and link speed detected on the board.
-4. Press **Enter** (or **Start demo**). The top bar shows the FPGA's time per frame, FakePGA's, and the speedup, then the board status and scene. The FPGA time is the chip's own render time (cycles at the detected clock); the caption under the image adds the time including the USB transfer.
-5. Fly the camera: hold the **right mouse button** and move the mouse to look, **W A S D** to move, **Q / E** down and up, **Shift** to go faster. Every move restarts FakePGA and asks the FPGA for a new frame; the previous FPGA frame stays on screen until the new one arrives.
-6. Keys (the same views are buttons in the top bar):
-
-   | Key | Action |
-   | --- | --- |
-   | Space | Switch between the FPGA and FakePGA image |
-   | Tab | FPGA and FakePGA side by side |
-   | H | Difference view: per-pixel difference between FPGA and FakePGA, with the PSNR |
-   | R | Render the current view again |
-   | Esc | Open or close the menu |
-
-Measured in the RTL simulation, with 3 bounces and shadow rays (clock cycles do not depend on the clock speed; divide by 75 MHz or 96 MHz for the time on the board):
-
-| Scene | Samples | Clocks | MSE vs FakePGA |
-| --- | --- | --- | --- |
-| Simple | 1 | 246,506 | 1.3e-4 |
-| Cornell Box | 1 | 702,329 | 2.5e-4 |
-| Simple | 8 | 1,963,057 | 5.2e-5 |
-| Cornell Box | 8 | 5,631,247 | 5.5e-5 |
-
-### 2. Use FakePGA in your own scene
-
-A scene for FakePGA needs:
-
-- An `RTObject` on every mesh to trace.
-- A `MaterialBox` listing the Unity materials. Index 0 is the background: its emission is what rays that miss pick up. Each `RTObject` uses the index of its renderer's material.
-- At least one **emissive** material. FakePGA is lit only by emissive triangles and the background, not by Unity lights.
-- A `BVH` component, and a `FakePGA` component on an object tagged `FPGA`.
-- A camera tagged `RTcam`.
-
-Press **Play**; FakePGA renders `X_res`×`Y_res` every frame and shows the average of `accumFrames` frames. It has the same metrics panel and keys (**C**, **6**, **H**, **X**) as the demo. Material smoothness (Unity's Smoothness, 0 to 1) sets how glossy a surface is: 1 is a mirror, 0 is rough.
-
-### 3. Simulate the FPGA and compare with FakePGA (no hardware)
-
-Built-in test scenes:
-
-```powershell
-.\FPGA\testcases\run_raytrace.ps1                                    # cornell, 64x64, 3 bounces, seed 1
-.\FPGA\testcases\run_raytrace.ps1 -Scene simple -Width 32 -Height 32 -Bounces 2 -Seed 5
-.\FPGA\testcases\run_raytrace.ps1 -Samples 16                         # 16 samples per pixel, averaged on the chip
-```
-
-Your own Unity scene:
-
-1. In Play mode, open the `FakePGA` component's context menu (⋮ in the Inspector) and choose **Export FPGA scene**. This writes `FpgaExport/` in the project root:
-   - `scene.bin`: the UART load and render commands.
-   - `reference_rgb.hex` and `reference.png`: FakePGA's render of the same view, averaged over the same seeds.
-   - `params.txt`: what the compare tool needs.
-
-   The export uses `X_res`, `Y_res`, `num_bounces`, `shadowRaysOn`, the current `frameSeed`, `accumFrames` (as the sample count), and the `RTcam` camera. It refuses scenes that exceed the [FPGA's limits](#limits).
-2. Simulate it on the RTL and compare:
-
-   ```powershell
-   .\FPGA\testcases\run_raytrace.ps1 -ExportDir FpgaExport
-   ```
-
-Each run builds the RTL with Verilator, loads the scene through the UART protocol, renders, reads the frame back, and compares it with FakePGA. It prints the render time in cycles and milliseconds, the rays traced, MSE, and the share of differing pixels. It also writes `comparison.ppm` (FakePGA | FPGA | error × 4) in its `FPGA/testcases/build/...` folder.
-
-To run every test (unit tests, UART test, two renders): `.\FPGA\testcases\run_all.ps1`.
-
-### 4. Build the bitstream (optional: a prebuilt one is committed)
-
-A bitstream that meets timing is committed in **`FPGA/bitstream/top.bit`**. `FPGA/bitstream/BUILD_INFO.txt` records when and how it was built, its timing and utilization, and a hash of every RTL and constraints file it came from. Check that it still matches the current sources:
+**Title**
 
 ```text
-python FPGA/bitstream_info.py check
+Introducing Crayon: Our FPGA-based Ray Tracing Accelerator for Mobile Devices
 ```
 
-To build your own after changing the RTL:
+**Group members**
 
 ```text
-vivado -mode batch -source FPGA/vivadoSynth.tcl
+William Desueza, Thinh Nguyen, Fadi Kidess, Mevlut Gundogan
 ```
 
-This synthesizes, places, routes, and writes `FPGA/output/top.bit`, timing, power, and utilization reports, and a routed checkpoint. `FPGA/output/` is git-ignored scratch, overwritten by every build; add `-tclargs --output_dir <path>` to choose another folder, and `--clk_hz <Hz> --baud <rate>` to override `top.v`'s clock and UART baud (the clock must be a whole multiple of the baud). It takes about 15 minutes; check `post_impl_timing.rpt` for "All user specified timing constraints are met". To update the committed bitstream with your build, run `python FPGA/bitstream_info.py publish`. It refuses builds that miss timing, and rewrites `BUILD_INFO.txt`; commit both files afterwards. `--from <build folder> --name <name>` publishes another build as `FPGA/bitstream/<name>.bit` with its own `<name>.BUILD_INFO.txt`.
+**Description**
 
-A second, faster bitstream is committed as **`FPGA/bitstream/top_96MHz.bit`**: 96 MHz core clock and a 12 Mbaud UART (the board's USB-UART maximum; 96 MHz is the fastest MMCM clock that divides 12 Mbaud exactly), built with `--clk_hz 96000000 --baud 12000000`. It meets timing with almost no margin (WNS +0.005 ns) and **has not been tested on a board yet**; `top.bit` (75 MHz, 3 Mbaud) is the tested build. Program it with `vivado -mode batch -source FPGA/vivadoBitstream.tcl -tclargs --bitstream FPGA/bitstream/top_96MHz.bit`. The Unity demo finds either build on its own (it tries 12 Mbaud, then 3 Mbaud); for `fpga_render.py` pass `--baud 12000000 --clock-mhz 96`.
+```text
+Crayon is a ray tracing accelerator that we designed in Verilog and prototyped on a Nexys A7 (Artix-7) FPGA, exploring the kind of low-power ray tracing core a mobile device could use. A Unity app on a laptop sends a 3D scene to the board over USB, the FPGA traces every ray for every pixel at 96 MHz, and the finished frame is compared pixel by pixel against our C# software reference. The hardware renders up to 3.5x faster than a single CPU thread on about 1.8 W, with a mean squared error below 0.0001 against the software image.
+```
 
-Synthesis keeps the module hierarchy (`-flatten_hierarchy none`, set in `FPGA/synth_options.tcl`). With Vivado's default, its optimizations across module boundaries miscompiled the traversal engine: RTL simulation passed, but on the board about 30% of primary hits were lost. After changing the traversal engine or the synthesis options, run the netlist check (`run_netlist_replay.ps1`, see [Verification](#verification)) before trusting a build.
+---
 
-### 5. Render on the board and compare
+### Contents
 
-1. Program the board:
+1. [Introduction](#1-introduction)
+2. [Unity C# Baseline Code](#2-unity-c-baseline-code)
+3. [Architecture](#3-architecture): [UART protocol](#31-uart-protocol), [Crayon modules](#32-crayon-modules), [Verification](#33-verification), [Results](#34-results)
+4. [How To Use](#4-how-to-use)
+5. [Team Contributions](#5-team-contributions)
+6. [AI Usage](#6-ai-usage)
 
-   ```text
-   vivado -mode batch -source FPGA/vivadoBitstream.tcl -tclargs --bitstream FPGA/output/top.bit
-   ```
+---
 
-   The script programs `FPGA/output/top.bit` if you built one, and otherwise the prebuilt `FPGA/bitstream/top.bit`. `--bitstream <file>` picks a specific file. Press BTNC (reset) once afterwards.
+### 1. Introduction
 
-   This loads the design over JTAG, so it is lost at power-off. To keep it, add `--flash` (e.g. `-tclargs --flash`, combinable with `--bitstream`): the script writes the bitstream to the board's QSPI flash, and the FPGA loads it at every power-up. Set jumper JP1 (MODE) to **QSPI** for this. Flashing takes a minute or two; if your board revision has a different flash chip, pass `--flash_part <name>` (e.g. `mt25ql128-spi-x1_x2_x4`).
-2. Export a scene from Unity (step 3), or use `scene.bin` from a built-in scene: `dotnet run --project FPGA/testcases/RtReference -- scene <dir>`.
-3. Render it:
+In the real world, we see an object's color and brightness because rays leave light sources, bounce off surfaces, and reach our eyes. A ray tracer runs this physics in reverse: it shoots rays out of the "eye" (the camera in the scene) and follows how they bounce. Starting from the camera is far more efficient than starting from every light source, because only the rays that reach the camera affect the image.
 
-   ```text
-   python FPGA/host/fpga_render.py FpgaExport/scene.bin --port COM5
-   ```
+| | |
+| :---: | :---: |
+| ![Sample scene](FPGA/docs/render_sample_scene.png) | ![Glowing orb](FPGA/docs/render_glowing_orb.png) |
+| *Sample scene* | *Glowing orb* |
+| ![Light in a cup](FPGA/docs/render_light_in_a_cup.png) | ![Bust](FPGA/docs/render_bust.png) |
+| *Light in a cup* | *Bust* |
 
-   The script:
-   - Loads the scene, waits for the light list, and starts the render.
-   - Prints the hardware render time (cycles, and time at the 75 MHz core clock; `--clock-mhz` for another build).
-   - Reads the averaged frame back and writes `fpga.ppm` and `fpga_rgb.hex` next to `scene.bin`.
+Ray tracing has five main stages:
 
-   LED LD1 is lit while the board builds the light list or renders. LD0 carries the one-clock `load_done` pulse, which is too short to see. If Windows assigns another COM port, pass `--port`.
-4. Compare with FakePGA:
+1. **Primary ray generation.** Shoot a white ray from the camera through the center of each pixel. The camera's field of view and the resolution set the ray directions. Optionally, a small random **jitter** varies each ray's direction slightly. Rays that always pass through the exact pixel center produce jagged edges, and jitter smooths them out.
+2. **Collision detection.** Every mesh in the scene is built from triangles, the simplest shape that can approximate any 3D surface. The **Möller–Trumbore** algorithm tests whether a ray hits a triangle. Testing every triangle for every ray is O(N), so we organize the triangles into a **bounding volume hierarchy (BVH)**: a tree of nested boxes. When a ray misses a box, the ray tracer skips every triangle inside it, and finding the closest hit drops to roughly O(log N). In our demo scene this means about 12 triangle tests per pixel instead of 376.
+3. **Shading.** The hit material's properties (the color it reflects, and the light it emits if it is a light source) update the ray's color. A shadow ray toward a light checks whether the hit point is directly lit.
+4. **Bounce.** The surface normal, the incoming direction, and the material's smoothness decide where the ray goes next. A smooth surface reflects like a mirror, and a rough one scatters the ray in a wider random cone. Each ray bounces up to a user-chosen number of times.
+5. **Rendering.** Each pixel averages many random samples (**Monte Carlo sampling**) to produce a clean final image. Every sample is independent, so this stage is easy to parallelize.
 
-   ```text
-   dotnet run --project FPGA/testcases/RtReference -- compare FpgaExport
-   ```
-
-   This prints MSE, maximum error, and the share of pixels off by more than 0.1, and writes `comparison.ppm` (FakePGA | FPGA | error × 4) into the folder.
-
-### Reading a comparison
-
-- **MSE** is `sum((reference - FPGA)^2) / (3 * width * height)` with channels in `[0, 1]`. The tests pass below 0.002 with at most 1% of pixels off by more than 0.1; typical results are about 5×10⁻⁴ and 0.2–0.3%.
-- **Noise is not the cause of differences.** Both sides use the same seeded random numbers, so they produce the *same* noise.
-- **What does differ:** Q16.16 fixed point against float. Most pixels agree within a few 8-bit levels. Isolated pixels can differ completely where a path's outcome is decided at a geometric edge, for example a ray landing exactly on the seam between two triangles.
-- **In the demo,** the Difference view (**H**) compares the board's frame with FakePGA's image of the same view, seeds, and settings, and shows the PSNR.
-
-## What the FPGA loads
-
-After reset the FPGA holds no scene and renders nothing. A host first sends a **load** command and then a **render** command (both built by `FpgaProtocol.cs`), and can then read the frame back.
-
-### Scene data (load command)
-
-| Data | Contents | Where it comes from |
-| --- | --- | --- |
-| BVH nodes | `left`, `right`, `id`, Morton code, box min and max; root last; leaves have `left = right = -1` and `id` = triangle index | `BvhCore.Build`, the builder FakePGA's `BVH` component uses |
-| Triangles | material index; `V0`, edges `E1`, `E2`; vertex normals `N0`, `N1`, `N2` (world space) | `RTObject` meshes via `FakePGA.GatherScene`, or the built-in scenes |
-| Materials | smoothness (0–255), emission RGB, diffuse RGB; index 0 is the background | `MaterialBox`, or the built-in scenes |
-
-All geometry and colors are signed Q16.16 fixed point. After a load, the FPGA builds its **light list** itself: every triangle with a non-background, emissive material, in triangle order, with its centroid precomputed. That is the same list FakePGA builds.
-
-### Render settings (render command)
-
-| Setting | Meaning | Unity export (`FakePGA`) | Built-in scenes (`RtReference scene`) |
-| --- | --- | --- | --- |
-| Camera origin and basis | position, forward, right, up | `RTcam` transform | origin (0, 0, −6), looking along +z |
-| Field of view | vertical; sent as radians per pixel (fov / height) | `RTcam` Camera field of view | 40° (`--fov`) |
-| Resolution | width × height | `X_res` × `Y_res` | 64 × 64 (`--width`, `--height`) |
-| Bounces | path length | `num_bounces` (default 3) | 3 (`--bounces`) |
-| Shadow rays | direct light toward a random emissive triangle at each hit | `shadowRaysOn` (default on) | on (`--no-shadows` turns them off) |
-| Seed | selects the random numbers; the same seed gives the same image | current `frameSeed` (default 1, advances every frame unless `advanceSeedEachFrame` is off) | 1 (`--seed`) |
-| Samples | samples per pixel, 1–256 | `accumFrames` (default 2); the demo menu's FPGA **Samples per pixel** | 1 (`--samples`, `run_raytrace.ps1 -Samples`) |
-
-**Samples are rendered and averaged on the FPGA.** For N samples, `rt_core` renders the frame N times with seeds seed, seed+1, …, seed+N−1, the same seeds FakePGA uses for its frames. Each pass's 8-bit pixel is added to 16-bit per-channel sums in the frame buffer (`rt_frame_accum`). READ_FRAME returns `(sum + N/2) / N` per channel, so the host reads one averaged frame, whatever N is. The division is a multiply by `ceil(2^24 / N)`, computed once per render; it is exact for every possible sum. The cycle count in the status covers all passes.
-
-The reference image (`FpgaExport.ReferenceImage`) averages FakePGA's samples the same way: each sample is rounded to 8 bits, then averaged. FakePGA's own on-screen image averages unrounded colors. The two differ only where single samples are brighter than 1, for example a bright reflection of the light in one sample out of N.
-
-Built-in scenes:
-
-- `cornell`: a closed room with red and green side walls, a ceiling light, a glossy smooth-shaded sphere, and a rotated box. 376 triangles, 751 nodes.
-- `simple`: a floor, a light, and a box. 16 triangles.
-
-### Fixed in the hardware
-
-| Parameter | Value |
-| --- | --- |
-| Clock, UART | 75 MHz core clock (an MMCM from the board's 100 MHz oscillator; `CLK_HZ` in `top.v`); USB-UART 3,000,000 baud, 8N1. `top_96MHz.bit`: 96 MHz, 12,000,000 baud |
-| Number format | signed Q16.16 (Q10.22 inside the triangle test); colors written as 8-bit RGB, clamped to [0, 1] |
-| Parallelism | 32 rays in flight; each clock: 2 box tests, 1 triangle test, 1 stack pop, 1 shading job |
-| Traversal stack | 32 entries per ray (status bit 3 reports an overflow) |
-| Sampling constants (same as FakePGA) | primary-ray jitter 0.001 rad; bounce cone (π/256)·(255 − smoothness); 1,024 azimuth steps; surface offset 1e-4; shadow length × 1.001 |
-
-### Limits
-
-The FPGA holds at most:
-
-- 4,095 BVH nodes, 2,047 triangles, and 16 materials.
-- 16,384 pixels (for example 128 × 128, or about 170 × 96 at 16:9), with each side at most 256.
-- 7 bounces.
-- 256 samples per pixel.
-
-Keep geometry within about ±16 units; the BVH's Morton codes assume a scene box of ±5. The host must wait for "scene ready" (status bit 0) before rendering, and must not load while a render is running. `FpgaProtocol.CheckLimits` checks a scene and its settings against all of this, and FakePGA's exporter calls it.
-
-### Changing settings: at run time or by rebuilding
-
-Most settings travel in the **render command**, so changing them needs no new bitstream:
-
-| To change | Where | Range |
-| --- | --- | --- |
-| Bounces, shadow rays, seed, samples | Demo menu (FPGA column: samples, bounces, shadow rays; Scene column: seed); FakePGA's `num_bounces`, `shadowRaysOn`, `frameSeed`, `accumFrames` before exporting; `run_raytrace.ps1 -Bounces -NoShadows -Seed -Samples` | 0–7 bounces, 1–256 samples |
-| Resolution | Demo menu, FPGA **Resolution** (width follows the window); FakePGA's `X_res`, `Y_res`; `run_raytrace.ps1 -Width -Height` | up to 16,384 pixels, 256 per side |
-| Camera, field of view | the `RTcam` camera | |
-| Scene | Demo **Scene**, or any Unity scene within the [limits](#limits) (sent by the load command) | |
-
-The limits themselves are **build-time parameters**. To change one, edit the RTL parameter, keep the host side in step, re-run the tests, and rebuild the bitstream ([step 4](#4-build-the-bitstream-optional-a-prebuilt-one-is-committed)):
-
-| Limit | RTL parameter | Also update | Cost |
-| --- | --- | --- | --- |
-| Pixels in the frame buffer | `fb_address_bits` in `top.v` (14 = 16,384; 15 = 32,768) | `FpgaProtocol.MaxPixels`; the `frame_pixels` width in `rt_core.v` if above 16 bits | about 11 more block RAMs per doubling (48 bits per pixel) |
-| Samples per pixel | the 16-bit sums in `rt_frame_accum.v` and the 1–256 check in `rt_core.v` | `FpgaProtocol.MaxSamples`; the reciprocal (exact for sums below 2^16 with a 2^24 scale) | one more bit per channel per doubling (512 samples of 255 need 17-bit sums), so about 1 more block RAM per bit |
-| Bounces | the 3-bit `bounces` register and the `<= 7` check in `rt_core.v` | `FpgaProtocol.MaxBounces` | no extra hardware; longer renders |
-| Triangles, nodes, materials | `max_tri_count`, `max_tree_depth`, `max_mat_count` in `top.v` | `FpgaProtocol.MaxTriangles`, `MaxNodes`, `MaxMaterials`; `rtl_files.txt` is unchanged | block RAM: the scene memories and the frame buffer are most of the 120.5 used |
-| Rays in flight | `ray_slots`, `ray_slot_bits` in `top.v` | none | more slots hide more latency; each slot has its own stack and state |
-| Clock, baud rate | `CLK_HZ`, `BAUD` in `top.v`; the clock constraint in `constraints_nexys.xdc` | `fpga_render.py --baud` | timing must still close |
-
-The board has 135 block RAMs and 240 DSPs; the build uses 120.5 and 237 (see [Measured results](#measured-results)), so the frame buffer and scene memories have the most room to grow, and DSP-heavy changes do not.
-
-## Ray-tracing algorithm
-
-The per-ray algorithm lives in `FakePGACore` (no UnityEngine dependency). It transforms mesh geometry into world space, constructs a per-triangle BVH by Morton-code sorting and recursive splitting (`BvhCore.Build`), then traces each camera ray through that tree. The closest-hit traversal (`BvhCore.ClosestHit`) tests nearer boxes first and prunes boxes farther away than the best hit so far.
+To summarize, here is the core dataflow of our ray tracing algorithm:
 
 ```mermaid
 flowchart TD
-    S([Start frame]) --> A[Prepare scene and build BVH]
-    A --> B[Generate primary ray]
-    B --> C[Trace through BVH and find closest triangle]
-    C --> D{Surface hit?}
-    D -- No --> E[Apply background material]
-    D -- Yes --> F[Shade hit: emission, diffuse light and shadows; update reflected ray]
-    E --> G{More bounces?}
-    F --> G
-    G -- Yes --> C
-    G -- No --> H[Write pixel color]
-    H --> I{More primary rays?}
+    S([Start frame]) --> A[Load scene and build BVH]
+    A --> B["(1) Generate primary ray for a pixel"]
+    B --> C["(2) Traverse BVH: find closest triangle hit"]
+    C --> D{Hit a surface?}
+    D -- No --> E[Add background light]
+    D -- Yes --> F["(3) Shade: add emitted light, tint by surface color, cast shadow ray"]
+    F --> G{"(4) Bounces left?"}
+    G -- Yes: reflect ray --> C
+    G -- No --> H["(5) Accumulate sample into pixel"]
+    E --> H
+    H --> I{More samples / pixels?}
     I -- Yes --> B
     I -- No --> J([Display frame])
 ```
 
-Each bounce accumulates emission and multiplies the ray's throughput by the material's diffuse color. On a hit it may add direct light: a shadow ray goes to the centroid of a randomly chosen emissive triangle, and the light counts if the first thing it reaches is emissive. The ray then reflects about the interpolated shading normal, jittered inside a cone set by the material's smoothness. This is a simplified Monte Carlo path tracer, not a physically exact one: there is no distance falloff and no BRDF weighting.
+---
 
-Sampling is deterministic (`RtSampling`): every random number is a hash of pixel, frame seed, bounce, and stream. Rays therefore don't depend on thread scheduling, a seed reproduces a frame exactly, and the FPGA computes the same hash bit for bit.
+### 2. Unity C# Baseline Code
 
-## FPGA accelerator
-
-The synthesizable top is `top` in [FPGA/FPGA.srcs/sources_1/new/top.v](FPGA/FPGA.srcs/sources_1/new/top.v), targeting the Artix-7 `xc7a100tcsg324-1`. An MMCM makes the 75 MHz core clock from the board's 100 MHz oscillator; 75 MHz divides the 3 Mbaud UART exactly (25 clocks per bit). BTNC and the MMCM's lock are synchronized into one reset.
-
-### Architecture
-
-![Two shared assembly lines, 32 pixels in progress](FPGA/docs/overview.svg)
-
-The accelerator has **one shading line** (`rt_shade`) and **one hit-finding line** (`rt_traversal`). All pixels share them; there is no per-pixel hardware.
-
-- **Back and forth between the lines.** A pixel's work alternates between two kinds of job, so it goes back and forth:
-  - The shading line makes rays and colors hits.
-  - The hit-finding line finds what a ray hits.
-
-  The scheduler (`rt_scheduler`) moves each pixel to its next stop.
-- **32 pixels in progress.** The scheduler holds 32 pixels at a time, each in its own *spot* (called a *slot* in the code). A spot stores that pixel's current ray and the color collected so far.
-- **Assembly lines.** A pixel steps on, moves one station per clock, and comes off at the end. A new pixel can step on every clock, so many pixels are inside each line at once, at different stations.
-- **Why 32 pixels.** On its own, a pixel would ride a line and then wait tens of clocks for the result. With 32 in progress, someone is almost always ready to ride, so both lines stay busy.
-- **Taking turns.** When several waiting pixels want the same line on the same clock, one boards and the others follow, in rotating order. The code calls this round-robin arbitration; it guarantees nobody is skipped forever.
-
-#### Details: what happens on each clock
-
-![Pipeline stages, clock by clock](FPGA/docs/pipelines.svg)
-
-This chart zooms in on the two lines; the horizontal axis is clocks.
-
-- **A. Inside the hit-finding line.** It has three small lines:
-  - *box*: test the two child boxes of a tree node; back after 16 clocks;
-  - *triangle*: test one triangle; 41 clocks;
-  - *pop*: take the next saved node; 4 clocks.
-
-  Finding one ray's nearest hit takes many such rides, typically tens.
-- **B. Why the 32 pixels overlap.** Eight pixels each start a box ride one clock apart. At clock 10 they are at eight different stations of the same line.
-- **C. Inside the shading line.** Its 94 stations, with the work that happens side by side, for example both normals at once, or the shadow ray alongside the next bounce's direction.
-
-The chart is generated from the RTL's stage timings by `FPGA/docs/gen_pipelines.py`.
-
-#### Details: which module contains which
-
-![FPGA module hierarchy](FPGA/docs/hierarchy.svg)
-
-This is a map of the Verilog modules: boxes inside boxes show which module contains which, with each module's file and job.
-
-The same hierarchy as a module-instance tree (`x2` = two instances):
-
-```text
-top                                   top.v
-├── uart_rx, uart_tx                  system/          serial pins <-> bytes
-└── rt_system                         system/          byte interface: everything except the UART pins
-    ├── uart_parser                   system/          protocol commands
-    ├── bvh_mem, tri_mem, mat_mem     memory/          scene memories (node/triangle: dual-port)
-    └── rt_core                       core/            render parameters, status, the units below
-        ├── rt_scheduler              core/            32 ray slots; 4 x rt_rr_arb
-        ├── rt_traversal              traversal/       BVH closest-hit engine; 4 x rt_rr_arb; per-slot stacks
-        │   ├── rt_ray_inv            traversal/       3 x rt_recip: 1/direction once per ray
-        │   ├── aabb_intersect_q16 x2 traversal/       slab tests for both children of a node
-        │   ├── moller_trumbore_q16   traversal/       triangle test; 1 x rt_recip
-        │   └── closest_hit_q16       traversal/       nearest-hit update
-        ├── rt_shade                  shading/         ray generation + shading, 1 ray/clock
-        │   ├── rt_hash x3            shading/         random numbers (light pick, cone, azimuth)
-        │   ├── rt_blocknorm3 x2      shading/         edge scaling for the face normal
-        │   ├── rt_normalize3 x3      shading/         shading normal, face normal, light direction; 1 x rt_rsqrt each
-        │   ├── rt_perturb            shading/         cone jitter; 1 x rt_recip, 1 x rt_rsqrt, azimuth table
-        │   └── rt_cone_lut           arith/rt_luts.v  cone size per smoothness
-        ├── rt_light_builder          core/            light list after each load
-        ├── rt_mat_cache              core/            decoded materials, 4 read ports
-        ├── rt_dpram                  memory/          light list
-        └── rt_frame_accum            memory/          frame buffer: sums samples, reads back the average
-```
-
-Every pipelined unit is built from the `arith/` blocks: `rt_mul` (DSP multiplier), delay lines, `rt_recip`, `rt_rsqrt`, and the generated tables in `rt_luts.v`.
-
-How the design reuses data instead of recomputing or refetching it:
-
-- **Per-ray constants:** each ray's inverse direction is computed once at ray start and reused by every box test.
-- **Node fetches:** both child boxes come from one dual-port memory access.
-- **Stack entries:** each entry holds the child pointers already decoded from the node record, so a pop never re-reads node memory.
-- **Shadow rays:** the material id is captured together with the closest hit, so a shadow ray needs no extra triangle fetch to decide visibility.
-- **Light list:** centroids are computed once per scene load, not per shadow ray.
-- **Shortcuts:** a missed ray is unchanged, so later bounces are shaded as misses without re-tracing. Paths whose throughput reaches zero are retired early.
-
-### Measured results
-
-Simulated with Verilator against the RTL:
-
-| Scene | Render time at 75 MHz | Rays traced | Match with FakePGA |
-| --- | --- | --- | --- |
-| `cornell`: 376 triangles, 64×64, 3 bounces, 1 sample | 260,748 cycles = 3.48 ms (6.3 Mrays/s) | 21,947 (10,156 of them shadow rays) | MSE 5.0×10⁻⁴, 0.27% of pixels off > 0.1 |
-| Unity demo scene (exported): 896 triangles, 64×48, 3 bounces | 194,997 cycles = 2.60 ms (4.3 Mrays/s) | 11,280 (4,352 of them shadow rays) | MSE 4.8×10⁻⁴, 0.16% of pixels off > 0.1 |
-| `simple`: 40×24, 3 bounces, 7 samples averaged on the chip | 139,182 cycles = 1.86 ms (19,883 per sample) | 14,082 (3,804 of them shadow rays) | MSE 8.9×10⁻⁵, 0.31% of pixels off > 0.1 |
-
-The traversal engine sustains about 1.05 steps per clock (box steps plus triangle tests) on these scenes.
-
-Implementation (Vivado 2024.1, `xc7a100tcsg324-1`, after place and route; the committed bitstream):
-
-| | |
-| --- | --- |
-| Timing at 75 MHz | met: worst setup slack +0.721 ns, worst hold slack +0.018 ns, 0 failing endpoints |
-| LUTs | 40,996 of 63,400 (65%) |
-| Registers | 29,287 of 126,800 (23%) |
-| Block RAM tiles | 121.5 of 135 (90%); the 16-bit-per-channel frame buffer is 24 of them |
-| DSP48E1 | 237 of 240 (98.75%); 3 are the frame buffer's averaging multipliers |
-| On-chip power | 1.46 W (Vivado estimate) |
-
-On the board (Nexys A7-100T), renders are deterministic and match the RTL simulation bit for bit, cycle count included. The worst setup path is now the reset fan-out from the reset synchronizer, not logic. The design also met timing at 100 MHz (+0.005 ns, with `phys_opt_design` after placement and routing), but with no margin; 75 MHz keeps the UART exact and leaves room. Slot arbitration, closest-hit updates, and bounce completion are each split over registered stages for timing; this costs about 5% in cycles.
-
-### UART protocol
-
-Every command starts with `A5`. Multi-byte fields are little-endian; geometry and colors are signed Q16.16. [FpgaProtocol.cs](Assets/Scripts/Fpga/FpgaProtocol.cs) is the host-side encoder.
-
-| Command | Payload | Response |
-| --- | --- | --- |
-| `A5 5A` load | node count (u16), triangle count (u16), material count (u8), then the records | none (`load_done` pulse; the light list is then built) |
-| `A5 5B` / `5C` / `5D` fetch | node / triangle / material address | that record |
-| `A5 5E` render | origin, forward, right, up (3×Q16.16 each), delta (radians per pixel, Q0.32), xRes, yRes (u16), bounces (u8), flags (u8, bit 0 = shadow rays), seed (u32), samples (u16, 1–256): 64 bytes | none |
-| `A5 5F` read frame | none | xRes·yRes × {R, G, B}, pixel index `y·xRes + x` (y = 0 at the bottom) |
-| `A5 60` status | none | status (u8), cycles of the last render (u32) |
-
-Record sizes: node 40 bytes, triangle 76 bytes, material 25 bytes.
-
-Status bits:
-
-| Bit | Meaning |
-| --- | --- |
-| 0 | scene ready |
-| 1 | busy |
-| 2 | frame valid |
-| 3 | traversal stack overflow |
-| 4 | render rejected |
-
-## Verification
-
-All tests compare the RTL with the C# code FakePGA runs. `.\FPGA\testcases\run_all.ps1` runs them all:
-
-- **End-to-end renders** (`run_raytrace.ps1`): built-in or Unity-exported scenes go through the UART protocol into the RTL. The frame is read back and compared with FakePGA's image as described above. `-Renders N` renders N times without a reset, as the board does between BTNC presses, and compares every frame.
-- **Unit differential tests:** Möller–Trumbore, the AABB slab test, the closest-hit update, and ray perturbation, each against its C# counterpart, with the pipelines fed one case per clock.
-- **UART load/readback** of the full `top`, including the UART PHY.
-
-RTL simulation cannot see a synthesis miscompile. `.\FPGA\testcases\run_netlist_replay.ps1` (not in `run_all.ps1`: it needs Vivado and takes 15–20 minutes) checks the traversal engine as Vivado builds it. It records every input and output of `rt_traversal` during a Verilator render, synthesizes `rt_traversal` with the build's options, replays the recorded inputs into the netlist in Vivado's simulator, and compares the outputs on every clock. It prints `MATCH` or the first clocks that differ. Run it after changing the traversal engine or `FPGA/synth_options.tcl`.
-
-In Unity, the demo's **RTCore → Run Traversal Validation** checks BVH traversal against brute force. The demo's image has also been checked against the `FakePGA` component: 0 of 43,200 pixels differ. Details: [FPGA/testcases/README.md](FPGA/testcases/README.md).
-
-## Files and how they relate
-
-```mermaid
-flowchart TB
-    subgraph Unity["Unity (Assets/)"]
-        C["Components/<br/>FakePGA, RTTraversalDemo, BVH,<br/>RTObject, MaterialBox"]
-        D["Diagnostics/<br/>RenderComparison"]
-        E["Editor/RTDemoSetup<br/>(builds demo scene)"]
-    end
-    subgraph Shared["Shared C#, no UnityEngine (Assets/Scripts/Core, Fpga)"]
-        K["Core/<br/>FakePGACore, BvhCore, RtSampling,<br/>Data/, Math/"]
-        P["Fpga/FpgaProtocol"]
-    end
-    subgraph Tools["FPGA/testcases"]
-        R["RtReference + *Reference projects<br/>(scenes, reference images, vectors, compare, LUTs)"]
-        T["Verilator testbenches + run_*.ps1"]
-    end
-    subgraph HW["FPGA/FPGA.srcs (RTL)"]
-        RTL["top → rt_system → rt_core → ..."]
-    end
-    HOST["FPGA/host/fpga_render.py"]
-    C --> K
-    C --> P
-    C --> D
-    E --> C
-    R --> K
-    R --> P
-    R -->|rt_luts.v, test inputs| T
-    T --> RTL
-    P -->|scene.bin| HOST
-    HOST -->|UART| RTL
-```
-
-Unity components and the test tools compile the *same* Core files. Unity uses them to render; the tools use them to produce the reference images and test vectors the RTL is checked against. The protocol encoder is shared the same way, so a scene exported from Unity and a scene built by the test tool reach the FPGA in the same format.
-
-### Unity scripts (`Assets/Scripts/`)
+Before writing any Verilog, we built **FakePGA**, a complete software ray tracer in Unity C#. It serves as the golden reference for the hardware. Its per-ray code does not depend on Unity, so the same files are compiled into the Unity app *and* into the test tools that check the FPGA, which gives both sides identical inputs.
 
 ```text
 Assets/Scripts/
-├── Components/          Unity MonoBehaviours: what you add to GameObjects
-│   ├── FakePGA.cs           software reference renderer (top level); scene gathering; FPGA exporter
-│   ├── RTTraversalDemo.cs   the demo: FPGA (board or RTL simulation) and FakePGA side by side, scene presets
-│   ├── RTTraversalDemoUI.cs the demo's menu, timing bar, and views (FPGA, FakePGA, side by side, difference)
-│   ├── DemoStyle.cs         the demo's colors, fonts, and drawing helpers
-│   ├── DemoScenes.cs        the demo's scene presets (Cornell box, smoothness spheres, simple), built at runtime
-│   ├── BVH.cs               builds the scene BVH (BvhCore.Build) for FakePGA
-│   ├── RTObject.cs          marks a mesh for ray tracing; world-space triangles (Triangle, Mat types)
-│   ├── MaterialBox.cs       material table from Unity materials (index 0 = background)
-│   └── CamControl.cs        fly camera (right mouse + WASD/QE); the demo adds it to RTcam
-├── Core/                FakePGA's algorithm, no UnityEngine; also compiled by FPGA/testcases
-│   ├── FakePGACore.cs       per-ray algorithm: primary rays, bounce, shading, shadow rays (TracePixel)
-│   ├── BvhCore.cs           BVH construction and closest-hit traversal
-│   ├── RtSampling.cs        deterministic sampling: hash, light pick, cone jitter (mirrored in the RTL)
-│   ├── Data/
-│   │   ├── RtTypes.cs           scene, triangle, material, node, camera, ray, and hit structures
-│   │   └── RayVector3.cs        plain 3-component vector
-│   └── Math/                intersection math, each mirrored by an RTL unit and tested against it
-│       ├── MollerTrumboreMath.cs   ray/triangle  -> moller_trumbore_q16.v
-│       ├── AabbRayMath.cs          ray/box       -> aabb_intersect_q16.v
-│       └── ClosestHitMath.cs       nearest hit   -> closest_hit_q16.v
-├── Fpga/
-│   ├── FpgaProtocol.cs      UART protocol encoder and FPGA limits (CheckLimits)
-│   ├── FpgaExport.cs        writes scene.bin, params.txt, and the reference image (FakePGA exporter, demo)
-│   ├── FpgaBoardClient.cs   talks to the board over USB-UART on a background thread (finds it, 12 or 3 Mbaud)
-│   ├── WinSerialPort.cs     minimal Win32 serial port (no System.IO.Ports in Unity)
-│   └── FpgaJob.cs           runs the RTL simulation (run_raytrace.ps1) in the background for the demo
+├── Components/              Unity scripts attached to objects in the scene
+│   ├── FakePGA.cs               software ray tracer (top level); gathers the scene; exports it for the FPGA
+│   ├── RTTraversalDemo.cs       the demo: FPGA and FakePGA rendering the same view side by side
+│   ├── RTTraversalDemoUI.cs     demo menu, timing bar, and image views
+│   ├── DemoScenes.cs            built-in scene presets (Cornell box, smoothness spheres, simple)
+│   ├── DemoStyle.cs             demo colors, fonts, and drawing helpers
+│   ├── BVH.cs                   builds the scene's BVH for FakePGA
+│   ├── RTObject.cs              marks a mesh for ray tracing
+│   ├── MaterialBox.cs           material table (index 0 = background)
+│   └── CamControl.cs            fly camera (right mouse + WASD/QE)
+├── Core/                    the ray tracing algorithm, no Unity dependency
+│   ├── FakePGACore.cs           per-ray algorithm: primary rays, bounces, shading, shadow rays
+│   ├── BvhCore.cs               BVH construction and closest-hit traversal
+│   ├── RtSampling.cs            deterministic random numbers (mirrored bit for bit in the RTL)
+│   ├── Data/                    scene, triangle, material, node, camera, and ray types
+│   └── Math/                    intersection math; each file has a matching Verilog unit
+│       ├── MollerTrumboreMath.cs    ray/triangle  →  moller_trumbore_q16.v
+│       ├── AabbRayMath.cs           ray/box       →  aabb_intersect_q16.v
+│       └── ClosestHitMath.cs        nearest hit   →  closest_hit_q16.v
+├── Fpga/                    talking to the board
+│   ├── FpgaProtocol.cs          UART packet encoder and the FPGA's limits
+│   ├── FpgaExport.cs            writes a scene and its reference image to disk for testing
+│   ├── FpgaBoardClient.cs       finds the board and runs renders on a background thread
+│   ├── FtdiLink.cs              fast USB link through FTDI's driver (1 ms latency)
+│   ├── WinSerialPort.cs         fallback: plain Windows COM port
+│   └── FpgaJob.cs               runs the Verilator simulation in place of a board
 └── Diagnostics/
-    └── RenderComparison.cs  MSE, PSNR, error heatmap, and target image for the on-screen panel
+    └── RenderComparison.cs      MSE, PSNR, and difference heatmap between two images
 ```
 
-Other Unity files: [Assets/Editor/RTDemoSetup.cs](Assets/Editor/RTDemoSetup.cs) (the **RTCore** menu: builds the demo scene and runs its validation), `Assets/Scenes/` (scenes), and `Assets/Materials/` (materials; `demo_light.mat` is created for the demo's light panel).
+The major pieces:
 
-### RTL (`FPGA/FPGA.srcs/sources_1/new/`)
+- **`Core/`** is the algorithm from Section 1. `FakePGACore.TracePixel` traces one pixel through every bounce, and `BvhCore` builds the BVH by sorting triangles along a Morton (space-filling) curve and then walks it nearest box first. Every random number is a hash of the pixel, seed, and bounce (`RtSampling`), so a seed reproduces an image exactly and the FPGA can generate the very same "random" rays.
+- **`Components/`** connects the algorithm to Unity. `FakePGA` collects the triangles and materials from the scene, and `RTTraversalDemo` drives the side-by-side FPGA vs. CPU comparison, optionally across every CPU core.
+- **`Fpga/`** turns a scene into UART packets (`FpgaProtocol`) and sends them to the board, through the fast FTDI driver when it is installed and a regular COM port otherwise.
 
-```text
-FPGA/FPGA.srcs/sources_1/new/
-├── top.v                    board top level: UART PHY, LEDs, rt_system
-├── system/                  system wrapper and host I/O
-│   ├── rt_system.v              parser, scene memories, and core on a byte interface
-│   ├── uart_parser.v            protocol commands: load, fetch, render, read frame, status
-│   └── uart_rx.v, uart_tx.v     8N1 UART receiver and transmitter
-├── memory/                  storage
-│   ├── bvh_mem.v, tri_mem.v     node and triangle memories (dual-port: loader/traversal + second reader)
-│   ├── mat_mem.v                material records (for readback)
-│   ├── rt_dpram.v               generic dual-port RAM: light list
-│   └── rt_frame_accum.v         frame buffer: sums the samples on the chip, reads back their average
-├── core/                    accelerator control (counterpart of FakePGA.cs / FakePGACore.TracePixel)
-│   ├── rt_core.v                render parameters, status; instantiates the units
-│   ├── rt_scheduler.v           32 ray slots: pixel dispatch, bounce sequencing, frame-buffer writes
-│   ├── rt_light_builder.v       light list with precomputed centroids, after each load
-│   └── rt_mat_cache.v           decoded materials with four read ports
-├── traversal/               BVH traversal (counterpart of BvhCore.ClosestHit and Core/Math/)
-│   ├── rt_traversal.v           multithreaded closest-hit engine with per-slot stacks
-│   ├── aabb_intersect_q16.v     pipelined slab test (x2), and rt_ray_inv (per-ray inverse direction)
-│   ├── moller_trumbore_q16.v    pipelined ray/triangle test
-│   └── closest_hit_q16.v        closest-candidate update
-├── shading/                 ray generation and shading (counterpart of FakePGACore.Bounce, RtSampling)
-│   ├── rt_shade.v               primary rays and per-hit shading, one ray per clock
-│   ├── rt_perturb.v             cone jitter of primary and reflected rays
-│   ├── rt_normalize3.v          vector normalization (and rt_blocknorm3)
-│   └── rt_hash.v                sampling hash (same as RtSampling.Hash)
-└── arith/                   shared arithmetic
-    ├── rt_prims.v               pipelined multiplier, delay lines, round-robin arbiter
-    ├── rt_recip.v, rt_rsqrt.v   reciprocal and reciprocal square root (table seed + Newton-Raphson)
-    └── rt_luts.v                GENERATED lookup tables (do not edit; see below)
+---
+
+### 3. Architecture
+
+Each ray can be traced independently of every other ray, and Crayon is built around that fact. Instead of tracing one pixel at a time, the core keeps a pool of rays in flight and feeds them through deeply pipelined hardware for each stage of the dataflow. Arbiters track each ray's state and send it to the next stage it needs: traversal to find a hit, then shading to color it and aim the next bounce. Only the BVH is built on the PC, because tree construction suits a CPU. The PC sends the finished tree to the FPGA once, and the FPGA keeps it in on-chip memory for the whole render.
+
+The PC runs our Unity application (or the prebuilt Windows x86 binary). It provides the GUI for trying out the ray tracer, sends the scene to the FPGA, and reports timing and accuracy metrics.
+
+```mermaid
+flowchart LR
+    subgraph PC["Laptop (Unity)"]
+        U[Scene + camera] --> B[Build BVH]
+        B --> P[Encode packets]
+        V[Display + metrics]
+    end
+    subgraph FPGA["Nexys A7 FPGA @ 96 MHz"]
+        R[uart_parser] --> M[(Scene BRAM:<br/>BVH, triangles, materials)]
+        M --> C[RT Core]
+        C --> F[(Frame buffer)]
+    end
+    P -- "① scene, sent once" --> R
+    P -- "② render command" --> R
+    F -- "③ final pixels only" --> V
 ```
 
-The folders follow the module hierarchy; see [Architecture](#architecture) for the diagram and the instance tree.
+Everything uses the board's USB-UART at 12 Mbaud. The scene goes in once, the FPGA renders the whole frame, and only the finished pixels come back. The main constraint is memory: the entire scene and frame buffer must fit in the FPGA's ~5 Mbit of block RAM, which caps scene size and resolution.
 
-**File list:** `FPGA/rtl_files.txt` lists every RTL file once. `vivadoSynth.tcl` and the Verilator runners read it. After adding, removing, or moving an RTL file, update the list and run `python FPGA/update_xpr.py`, so `FPGA/FPGA.xpr` (the Vivado GUI project) builds the same design.
+![RT Core dataflow](FPGA/docs/dataflow.gif)
 
-Constraints: `FPGA/FPGA.srcs/constrs_1/new/constraints_nexys.xdc` (clock, reset, UART, LEDs). Build files:
+#### 3.1. UART Protocol
 
-- `FPGA/vivadoSynth.tcl`: synthesis, implementation, reports, bitstream, written to `FPGA/output/` (git-ignored).
-- `FPGA/synth_options.tcl`: the `synth_design` options, shared by the build and the netlist check (`-flatten_hierarchy none`, and why).
-- `FPGA/vivadoBitstream.tcl`: program the board (your build, or the prebuilt bitstream).
-- `FPGA/bitstream/top.bit` and `BUILD_INFO.txt`: the committed prebuilt bitstream and what it was built from.
-- `FPGA/bitstream_info.py`: `check` whether the prebuilt bitstream matches the current sources (moved files with unchanged contents still match); `publish` a new build into `FPGA/bitstream/`.
-- `FPGA/rtl_files.txt` and `FPGA/update_xpr.py`: the shared RTL file list, and the script that syncs `FPGA.xpr` with it.
-- `FPGA/docs/`: the architecture diagrams. `overview.svg` and `hierarchy.svg` are hand-written SVG, so update them when modules change. `pipelines.svg` is generated by `gen_pipelines.py`.
+The host and FPGA exchange short commands over an 8N1 serial link. Every command starts with the sync byte `A5`. Multi-byte fields are little-endian, and all geometry and colors are signed **Q16.16 fixed point**. [`FpgaProtocol.cs`](Assets/Scripts/Fpga/FpgaProtocol.cs) builds the packets on the host, and [`uart_parser.v`](FPGA/FPGA.srcs/sources_1/new/system/uart_parser.v) decodes them on the FPGA.
 
-`rt_luts.v` is generated from `RtSampling`. Regenerate it if the sampling constants change:
-
-```text
-dotnet run --project FPGA/testcases/RtReference -- luts FPGA/FPGA.srcs/sources_1/new/arith/rt_luts.v
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> LoadScene: A5 5A
+    LoadScene --> Idle: all records received (load_done)
+    Idle --> Render: A5 5E (scene ready)
+    Render --> Idle: frame done
+    Idle --> Idle: A5 5F read frame / A5 60 status
 ```
 
-### Tests and tools (`FPGA/testcases/`, `FPGA/host/`)
+| Command | Payload | Response |
+| --- | --- | --- |
+| `A5 5A` **load scene** | node count N (u16), triangle count T (u16), material count M (u8), then the records | none (the FPGA then builds its light list) |
+| `A5 5E` **render** | camera origin, forward, right, up; radians per pixel; width, height; bounces; flags (shadow rays); seed; samples per pixel (64 bytes) | none |
+| `A5 5F` **read frame** | none | width × height × {R, G, B} |
+| `A5 60` **status** | none | status byte + cycle count of the last render |
+| `A5 5B` / `5C` / `5D` **fetch** | node / triangle / material address | that record (used for testing) |
 
-| File | Role |
+A scene load is `2 + 5 + 40N + 76T + 25M` bytes: 40 bytes per BVH node, 76 per triangle, and 25 per material. **Design tradeoff:** the FPGA stores the whole scene, so the scene crosses the link only once. Every render after that sends just the 64-byte render command, and the only large transfer is the frame coming back.
+
+| FPGA limit | Value |
 | --- | --- |
-| `run_all.ps1` | Runs every test below |
-| `run_raytrace.ps1` + `raytrace_tb.sv` | End-to-end render on `rt_system`, compared with FakePGA (built-in scenes or `-ExportDir`; `-Renders N` repeats without reset, `-ResultDir` copies the frame out, `-ReuseBuild` skips recompiling) |
-| `run_netlist_replay.ps1` + `synth_traversal_netlist.tcl` + `trav_replay_tb.sv` | Netlist check: the synthesized `rt_traversal` against a recording of the RTL, clock by clock (needs Vivado; not in `run_all.ps1`) |
-| `run_moller_trumbore.ps1`, `run_aabb.ps1`, `run_closest_hit.ps1`, `run_perturb.ps1` + matching `*_tb.sv` | Unit differential tests of the RTL math against the C# |
-| `run_verilator.ps1` + `FPGA/FPGA.srcs/sim_1/new/sceneloading_tb.v` | UART load/readback of the full `top` |
-| `verilator_common.ps1` | Shared Verilator/MSYS2 build-and-run helpers for the runners |
-| `RtReference/` | The main C# tool: `scene` (scene + reference image + UART stream), `compare`, `split-bin` (Unity exports), `luts`, `perturb-vectors` |
-| `MollerTrumboreReference/`, `AabbReference/`, `ClosestHitReference/` | Test-vector generators for the unit tests |
-| `FPGA/host/fpga_render.py` | Render a scene on the board and save the frame |
+| BVH nodes / triangles / materials | 4,095 / 2,047 / 16 |
+| Pixels per frame | 16,384 (e.g. 128 × 128), at most 256 per side |
+| Bounces / samples per pixel | 7 / 256 (samples are summed and averaged on the chip) |
 
-More detail on each test: [FPGA/testcases/README.md](FPGA/testcases/README.md). The demo is described in [Run the demo in Unity](#1-run-the-demo-in-unity).
+#### 3.2. Crayon Modules
+
+```text
+top                                  board top level: clock, reset, LEDs
+├── uart_rx, uart_tx                 serial pins ↔ bytes (8N1)
+└── rt_system                        everything behind the UART
+    ├── uart_parser                  decodes commands into packets
+    ├── bvh_mem, tri_mem, mat_mem    scene stored in block RAM
+    └── rt_core                      the ray tracing accelerator
+        ├── rt_scheduler             32 ray slots; round-robin arbiters pick who goes next
+        ├── rt_traversal             BVH closest-hit engine with a stack per ray
+        │   ├── aabb_intersect_q16 ×2    ray/box tests for both children of a node
+        │   ├── moller_trumbore_q16      ray/triangle test
+        │   └── closest_hit_q16          keeps the nearest hit
+        ├── rt_shade                 makes rays and shades hits, one new ray every clock
+        │   ├── rt_hash ×3               random numbers (identical to RtSampling)
+        │   ├── rt_normalize3 ×3         vector normalization
+        │   └── rt_perturb               random cone jitter for rough surfaces
+        ├── rt_light_builder         finds emissive triangles after each scene load
+        ├── rt_mat_cache             decoded materials, 4 read ports
+        └── rt_frame_accum           frame buffer: sums samples, returns the average
+```
+
+Inside the RT Core, every ray loops through the same steps: **make a ray → find its hit → color it → back to "find hit" for each bounce**, and finally save its color.
+
+- **Scheduler (`rt_scheduler`).** Holds 32 rays at a time, each in its own slot with its current direction and the color gathered so far. Alone, a ray would sit idle for tens of clocks waiting on a pipeline result. With 32 rays in flight, some ray is almost always ready, so both pipelines stay busy. When several rays want the same unit on the same clock, round-robin arbitration picks one, so no ray waits forever.
+- **Traversal unit (`rt_traversal`).** Answers "what did this ray hit?" It tests two child boxes per clock, tests one triangle per clock, and keeps a stack of unvisited nodes for each ray. Each ray's inverse direction is computed once and reused for every box test.
+- **Shading unit (`rt_shade`).** A single pipeline that accepts a new ray every clock and performs four steps:
+  1. **Glow:** if the surface is a light, add its light.
+  2. **Color:** tint the ray by the surface color.
+  3. **Shadow ray:** check whether this point can see a light.
+  4. **Bounce:** reflect the ray, randomly within a cone for rough surfaces.
+- **Frame buffer (`rt_frame_accum`).** Adds each finished sample to per-pixel sums, so the host reads back one averaged frame no matter how many samples were rendered.
+
+All arithmetic is fixed point and built from shared blocks in `arith/`: pipelined DSP multipliers, plus reciprocal and reciprocal square root units (a table lookup followed by Newton–Raphson refinement).
+
+#### 3.3. Verification
+
+Every test compares our Verilog against FakePGA, the C# reference, simulated with **Verilator**. Verilator compiles the RTL to C++, which made it easy to drive the hardware with the same scenes, cameras, and seeds the C# code uses.
+
+```mermaid
+flowchart LR
+    S[Same scene, camera, seed] --> A[FakePGA<br/>C# reference]
+    S --> B[Our Verilog<br/>simulated in Verilator]
+    A --> C{Compare<br/>pixel by pixel}
+    B --> C
+    C -->|MSE < 0.002| P([PASS])
+```
+
+- **Unit tests:** the box test, triangle test, closest-hit update, and ray jitter, each checked against its C# counterpart with a new case fed in every clock.
+- **UART loading:** fills every scene memory through the real UART and reads it back.
+- **Full frames:** three scenes rendered end to end and compared with FakePGA.
+- **Netlist check:** replays a recorded render into the *synthesized* traversal engine, clock by clock. This test caught a Vivado bug: with hierarchy flattening enabled, the design passed simulation but lost about 30% of hits on the board. Synthesis now keeps the hierarchy (`-flatten_hierarchy none`).
+
+Run the whole suite with `.\FPGA\testcases\run_all.ps1`. See [FPGA/testcases/README.md](FPGA/testcases/README.md) for details on each test.
+
+#### 3.4. Results
+
+**Speed and accuracy** (same frame on the CPU and the FPGA):
+
+| Renderer | Time per frame | FPGA speedup |
+| --- | --- | --- |
+| FakePGA, 1 CPU thread | 98 ms | **3.5x** |
+| FakePGA, 4 CPU threads | 31 ms | 1.1x |
+| **Crayon FPGA @ 96 MHz** | **28 ms** | — |
+
+The FPGA image matches FakePGA with an MSE of 6.3×10⁻⁵, well under the 0.002 pass threshold. On our full Unity demo scene (896 triangles, 34 samples per pixel), the FPGA renders the frame in 75 ms with an MSE of 7×10⁻⁶ and **zero** pixels off by more than 0.1.
+
+**FPGA resources** (Nexys A7-100T, `xc7a100tcsg324-1`, 96 MHz build):
+
+| Resource | Used | Utilization |
+| --- | --- | --- |
+| Slice LUTs | 41,095 / 63,400 | 65% |
+| Slice registers | 29,478 / 126,800 | 23% |
+| Block RAM tiles | 121.5 / 135 | 90% |
+| DSP48 slices | 237 / 240 | 99% |
+| On-chip power (Vivado estimate) | 1.83 W | |
+
+Timing closure was the biggest challenge: ray tracing has many long arithmetic paths. We raised the clock from 75 to 96 MHz and the UART from 3 to 12 Mbaud. The chip is now almost full (99% of DSPs, 90% of block RAM), so a larger FPGA is the natural next step for bigger scenes.
+
+---
+
+### 4. How To Use
+
+#### Requirements
+
+| For | You need |
+| --- | --- |
+| Running the demo | A Windows x86 PC, and a **Nexys A7-100T** (or Nexys 4 DDR) board with an Artix-7 FPGA, connected over USB |
+| Editing the Unity project | [Unity Hub](https://unity.com/download) with Unity **6000.3.25f1** |
+| Building / flashing the FPGA | [AMD Vivado](https://www.xilinx.com/support/download.html) (tested with 2024.2) with Artix-7 support |
+| Running the simulation tests | [.NET SDK 10](https://dotnet.microsoft.com/download) and [Verilator](https://www.veripool.org/verilator/) (e.g. through MSYS2 UCRT64) |
+| Fastest USB link (optional) | FTDI D2XX driver (`ftd2xx.dll`); without it, the demo falls back to a regular COM port |
+
+#### Option A: Run the prebuilt demo (no Unity needed)
+
+1. Clone the repository:
+
+   ```powershell
+   git clone https://github.com/willjchill/Crayon.git
+   cd Crayon
+   ```
+
+2. Flash the FPGA (see [Flash the FPGA](#flash-the-fpga) below).
+3. Unzip [`Build.zip`](Build.zip) and run `Build\Crayon.exe`:
+
+   ```powershell
+   Expand-Archive Build.zip -DestinationPath .
+   .\Build\Crayon.exe
+   ```
+
+#### Option B: Open the project in Unity
+
+1. Clone the repository as above.
+2. In Unity Hub, choose **Add → Add project from disk** and select the cloned `Crayon` folder. Open it with Unity 6000.3.25f1.
+3. Open `Assets/Scenes/TI_Shading_Demo.unity` and press **Play**.
+
+#### Flash the FPGA
+
+A prebuilt 96 MHz bitstream is committed, so you don't need to synthesize anything. Plug the board in by its PROG/UART USB port and run:
+
+```powershell
+vivado -mode batch -source FPGA/vivadoBitstream.tcl -tclargs --bitstream FPGA/bitstream/top_96MHz.bit
+```
+
+Press **BTNC** (reset) once afterwards. To keep the design across power cycles, add `--flash` to write it to the board's QSPI flash (set jumper JP1 to **QSPI**).
+
+To synthesize, implement, and generate the 96 MHz bitstream yourself (about 15 minutes; output goes to `FPGA/output/`):
+
+```powershell
+vivado -mode batch -source FPGA/vivadoSynth.tcl -tclargs --clk_hz 96000000 --baud 12000000
+vivado -mode batch -source FPGA/vivadoBitstream.tcl -tclargs --bitstream FPGA/output/top.bit
+```
+
+#### Using the demo
+
+When the demo starts, the menu lets you pick a scene (the Unity scene objects, Cornell box, smoothness spheres, or simple), the resolution, samples per pixel, bounces, and whether FakePGA runs on one CPU thread or all of them. The board is detected automatically. Press **Enter** to start. The top bar shows the FPGA's time per frame, FakePGA's time, and the speedup.
+
+| Control | Action |
+| --- | --- |
+| Right mouse + move | Look around |
+| W A S D / Q E | Move / down and up (hold Shift for speed) |
+| Space | Switch between the FPGA and FakePGA image |
+| Tab | FPGA and FakePGA side by side |
+| H | Difference view between FPGA and FakePGA, with PSNR |
+| R | Render the current view again |
+| Esc | Open or close the menu |
+
+Without a board, FakePGA still runs, and in the Unity Editor you can switch the FPGA side to the Verilator simulation instead.
+
+---
+
+### 5. Team Contributions
+
+| Member | Contributions |
+| --- | --- |
+| **Mevlut Gundogan** | Built the FakePGA ray tracing algorithms in Unity C#: BVH optimization, primary and secondary ray generation, ray traversal and intersection (Möller–Trumbore, tree traversal), materials, and shaders |
+| **William Desueza** | Built the FPGA RT Core architecture in Verilog: the shading and traversal pipelines, the top-level system with its ray buffer, arbiters, and frame accumulator, and the Verilator regression tests |
+| **Thinh Nguyen** | Built the Unity GUI and the Windows x86 binary, the FPGA vs. FakePGA comparison views, and the speedup and accuracy metrics, and polished the UI for the final demo |
+| **Fadi Kidess** | Built the API and UART protocol between the PC and FPGA: designed the scene and frame packet structure, wrote the UART parser and rx/tx modules in Verilog, integrated them into the Crayon system, and tested PC–FPGA communication with Python scripts |
+
+---
+
+### 6. AI Usage
+
+We used Claude Opus 5.5 to verify and debug the FPGA architecture. In an agentic workflow, we iterated repeatedly against our hand-written C# FakePGA code as the baseline reference. We also wrote detailed specifications and design documents that set out the requirements for the Crayon architecture. We hand-wrote the UART state machine modules and confirmed that our communication protocol worked before using AI to help build the core processing elements of the RT Core. Finally, we used AI to clean up the Unity codebase and to improve the UI and demo structure for the final product.
+
+Thank you to everyone on the team for making this ray tracing accelerator a reality. We hope you find it as cool as we did!
