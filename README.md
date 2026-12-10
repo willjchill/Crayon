@@ -13,7 +13,7 @@ Ray tracing is a rendering technique that follows simulated rays of light throug
 
 ### YouTube Demo
 
-**Video:** [ TO-DO: Insert link to YouTube video ]
+**Video:** https://www.youtube.com/watch?v=SkuoHSs-9nU
 
 **Title**
 
